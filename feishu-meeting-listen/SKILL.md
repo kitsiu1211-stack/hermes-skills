@@ -52,6 +52,21 @@ category: feishu
 
 **唯一入会方案**：官方 Bot 入会（`main.py`）或字幕旁听（`meeting_transcribe.py`）。
 
+### 🚨 退会铁律（2026-11-10 用户 6 分钟内说 3 次后固化）
+
+用户说「退出会议 / 别进了 / 停止」= **立即且永久**。动手前先回答一个问题：**谁会把我拉回去？** 只做「退会 + kill 监听」等于没退。
+
+顺序不可颠倒：
+
+1. **先掐通知源**：`hermes pause`（或停掉那个会议会话的 turn 派发）。**必须在杀进程之前**——gateway 发现后台进程被 SIGTERM 杀掉，会把「后台进程退出」通知推给原会话，老会话被唤醒后按自己的剧本重新 `meeting-join` + 重启监听。11-10 第一轮就是这个循环，杀一次进一次。
+2. **再退会**：`lark-cli vc +meeting-leave --as bot --meeting-id <mid>`。
+3. **先停守护、再停进程树**：禁用 `scripts/meeting_watchdog.sh`（那条每分钟检测「用户在会中就重启 poll.sh」的 cron/launchd），并排查外层 supervisor/守护壳，然后一次性 kill 整棵进程树。只 kill 监听进程而不停守护，一分钟后原地复活。
+4. **核验**：`+meeting-list-active --as bot` / 状态查询显示 `bot is not in the meeting`，并**观测 2 分钟无重入**。
+5. **才回话**。回复里写明停掉了哪条链路（会话通知 / watchdog / supervisor），不要只报一句 `meeting-leave` 返回 ok——「已退出」说早了就是第二次被打回。
+
+- 用户本人还在会里时 watchdog 会一直想拉起监听：临时移出 `$HOME/meeting_logs/.active_monitors` 里该 mid，或把 watchdog 从调度里摘掉，别靠反复 kill。
+- ESTOP / `hermes pause` 恢复（`hermes resume`）只恢复消息接收，**不等于解除退会状态**：恢复后不要自动重新入会，等用户重新说「监听」。
+
 ### 🆕 Bot 单独入会（用户不在会）+ 预约定时旁听（2026-09-20 落地）
 
 用户说「**as bot 入会，不用说话，结束后发我纪要**」（用户本人不参会）时的标准做法：
@@ -88,6 +103,8 @@ bash ~/.hermes/skills/feishu/feishu-meeting-listen/scripts/poll.sh <meeting_id> 
 5. `--check` 全绿（凭据就位）
 6. 🚨 **`opening_line` 必须留空**（2026-09-10 用户纠正：「你不能进去就开麦」）——填了开场白 = 豆包入会就在会议里念自我介绍，50 人会议社死。现在 `opening_line: ""`，且 `config.yaml` 新增 **入会静音门控**：`mute_by_default: true` + `wake_words: [浪子, 小浪]` + `wake_window_seconds: 90`。实现在 `main.py` `forward_doubao_to_byteview()`——豆包 TTS 字节流默认全部丢弃，只有会议 ASR 文本里出现 wake word 才开麦（窗口内有效）。`persona.md` 第一铁律同步写「默认全程静音、被点名才开口」（`_load_persona()` 读 `persona.md` 作 `system_role`，注意它是相对路径，main.py 必须在项目根目录启动）。验证脚本 `/tmp/test_mute_gate.py`（3 个场景全通过）。
    - `doubao_model` 仍通过 `_start_session_payload` 传给豆包；`say_text()` 已从 main.py 移除
+   - **会议语音不要跟着 Hermes 全局 TTS 一起换**：Hermes 的默认 TTS/STT 已切到 DeepSeek command provider，但会议管线仍必须用豆包端到端——会议要边说边被打断（barge-in），DeepSeek TTS 是一次性整段文件合成，换过去就变成“说完整句才出声”
+   - **可运行工程在 `~/Documents/Codex_Project/feishu-voice-agent-starter`**（`~/voice_agent` 只剩三个旧文件，不是完整工程，别在那儿找 main.py）；开麦前自检 `cd 到工程根 && python3 main.py --check`，全绿意味着 lark auth + 豆包 app_id/api_key/app_key + voice config 就位
 
 **🎭 人设灵活性**（2026-07-21 修正）：
 - ❌ **旧 persona**：锁死「AI销售助手，只能提供客户洞察」——豆包端到端模型严格跟随 `system_role`，用户说「你不智能」就是因为人设太窄，LLM 只能回答客户相关，无法动态适配会议类型
@@ -128,11 +145,22 @@ msg.payload = audio
 
 ## 触发条件
 
-**入会触发器**（2026-07-21 用户偏好）：用户发来任何消息 → 立即 `lark-cli vc +meeting-list-active --as user` → 有会议就 `main.py --meeting-no <no>` 入会。不需要用户说「旁听」「入会」「进会」——Agent 主动检测、主动入会。❌ 不用定时任务、不用脚本、不用 cron。
+**入会触发器**（2026-07-21 用户偏好，2026-11-24 修正）：用户说「旁听会议 / 听一下会议」→ 走下面的**默认旁听口径**（`--as user` 静默，不入会）。用户说「入会 / 开麦 / 进会 / 可以说」→ 才 `main.py --meeting-no <no>` 入会。❌ 不用定时任务、不用脚本、不用 cron。
+
+**🚫 禁止「检测到活跃会议就主动入会」**：旧口径（任何消息 → 查活跃会议 → 有会就入会）已作废，与默认旁听口径直接冲突，2026-11-23 就是这样被用户纠正的（「as user 旁听会议，不会发言，不用入会」）。查 `+meeting-list-active` 只用于确认「现在有没有会」这一事实，不构成入会理由。
 
 **聊天监控**：入会后 `poll_meeting_chat()` 自动运行，检测「浪子」触发回复。
 
-**字幕旁听**：用户说「旁听会议」→ `listen_subtitles.py`（bot 入会 + 字幕轮询）。详见 `references/subtitle-polling.md`。
+**🎧 默认旁听口径（2026-11-16 用户明确）**：用户说「旁听会议」时，默认走 `--as user` 静默旁听，**不入会、不发言、不发会中消息、不起 main.py**。只有用户明确说「入会」「开麦」「可以说话」时，才走 Bot 入会 + 豆包语音。不要因为检测到活跃会议就自作主张入会。
+
+**⚠️ 120002 与身份无关**：`--as user` 直读事件同样需要会议 owner 在安全设置里开「AI 摘要 / 允许智能体加入会议」，未开时返回 `120002 This user is temporarily unable to retrieve meeting events`。连续两次仍报就把结论直接告诉用户去让 host 开，不要反复重试或私自改用 bot 入会。
+
+**🚨 拉不到就必须给替代动作，不许以「好，停了」收尾**（2026-11-23 教训：一场周例会因此一个字没留下）。报 120002 的同时，同一段话里必须带上：
+1. **记下 `meeting_id` 和会议标题**，写进会话或 `~/meeting_logs/_pending/<meeting_id>.md`；
+2. **一句兜底**：会后用妙记补——`lark-cli minutes +search --as user --owner-ids me --start <会议当天> --format table` 找到该会 → `lark-cli minutes +detail --minute-tokens <token> --transcript` 拉逐字稿 → 按 `meeting-minutes` 出纪要卡片（妙记生成有 1-5 分钟延迟，会后 10 分钟再查）；
+3. 用户当场说「算了 / 静默吧」也要先把这句兜底说完再收，**只许放弃实时旁听、不许放弃这场会的内容**。别追加追问。
+
+**字幕旁听**：用户明确要「bot 替我留在会里」时才 `listen_subtitles.py`（bot 入会 + 字幕轮询）。用户只说「旁听会议」→ 走上面的 `--as user` 静默口径，不入会。详见 `references/subtitle-polling.md`。
 
 **🎯 三种入会模式**（2026-07-22 最终定型）：
 
