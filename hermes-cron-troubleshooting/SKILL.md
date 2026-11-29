@@ -28,6 +28,8 @@ And use it for the **reverse** — the user says "关闭掉吧" / "帮助不大"
 
 1. **List jobs** — `cronjob action='list'`. Note `job_id`, `last_status`, `last_run_at`, `next_run_at`.
 2. **Read the REAL error** — cron run output is saved at `~/.hermes/cron/output/<job_id>/<YYYY-MM-DD_HH-MM-SS>.md`. Tail it; the actual exception is at the bottom (e.g. `RuntimeError: Non-streaming API call timed out after 600s with no response`). The delivery message only carries the error class, not the detail — always check the file.
+2.5 **先查产物，再决定重跑** — 判失败不等于没干活。看 `~/.hermes/cron/output/<job_id>/` 最新文件：若产物已完整落盘（如 30KB 卡片稿），失败只发生在「模型收尾/交付」环节，**补发原文即可，整任务重跑等于白烧一遍 token 且可能二次卡死**。反例（2026-W48 周深读）：产物 10:52 已生成，任务判失败、卡片和回执都没发，外部哨兵按「无产物」记账——对账时口径就错了一档。
+
 3. **Classify**:
    - `provider timeout` / `Non-streaming API call timed out` → provider-side stall (slow/no response). Fix: fallback chain (below). The 600s threshold is the hard interrupt; a healthy provider answers in seconds.
    - `Response remained truncated after N continuation attempts` → same root cause as provider timeout (provider stalled on initial call, returned a partial reply after retry, Hermes tried to continue and the response kept getting truncated). Apply the same fix path: fallback chain + sentinel watchdog. **Do NOT immediately re-run — probe first** (Pitfalls).
@@ -431,6 +433,57 @@ grep -c "disk I/O error" ~/.hermes/logs/agent.log   # 验证2：不再增长
 # 验证3：session_search 恢复可用（能返回结果而不是报错）
 ```
 **同一个动作顺带治缓存配置漂移**：进程启动时读入的配置会一直用下去 —— 例如 `mcp_servers.my-coffee.enabled: false` 已写进 config.yaml，但长跑进程仍每 5 分钟重试一次、刷 401（09-25 单日 218 条）。**判据**：配置已改 + 行为未变 ⇒ 需重启，别去反复改配置。
+
+### 网关停机＝所有 cron 一起停摆（2026-11-12 实测，86 分钟黑洞）
+
+cron 调度器跑在 gateway 进程里，**网关一停，定时任务全部静默，且不会事后补发**（catch-up off）。11-12 `hermes update` 让网关 09:25–10:51 离线 86 分钟：会议收尾哨兵连续 `missed ×14`，期间任何到点的 job 一概没跑，飞书侧看起来像「今天什么都没发生」。
+
+排查与收尾顺序：
+
+```bash
+# ① 先确认停摆窗口（不是 job 自己坏了）
+grep -E "Gateway shutting down|connected|SIGTERM" ~/.hermes/logs/gateway.log | tail -20
+# ② 数一下这窗口里本该跑几次（按 schedule 手算，别信 job 的 last_run）
+python3.11 -c "import sqlite3,os;c=sqlite3.connect('file:'+os.path.expanduser('~/.hermes/cron/executions.db')+'?mode=ro',uri=True);print(c.execute(\"select status,count(*) from executions where started_at>='<窗口开始日>' group by status\").fetchall())"
+# ③ 恢复后确认 job 重新出卡（不是只把进程拉起来就算了）
+```
+
+- **判据**：`executions.status` 出现 `missed` / `unknown` 且时间集中在同一窗口 ⇒ 归因网关停机，不要逐个改 job。
+- `unknown` 特殊：`Scheduler restarted after this execution's owner exited before a durable terminal state` = 进程被杀导致终态没写盘，任务**可能跑了也可能没跑**，必须去会话里核有没有产出。
+- 交付物里写「停机窗口 + 期间到点任务数 + 是否有产出」，别只说「重启好了」。
+
+### 关机造成的漏跑：catch_up 是结构性修法，补跑要算「同质成本」
+
+机器睡过去导致周任务漏跑时，工序是 **先核 cron 表 → 先定补/不补 → 再改参数**，别直接开跑。
+
+1. **核表定性**：`cronjob action='list'` 看 `last_run_at` / `next_run_at`。`last_run_at` 停在上一周期、`next_run_at` 已跳到下周 ⇒ 上周那次真的没跑，不是延迟。
+2. **补不补的判据（三条，命中任一条就不补）**：
+   - **同质**：离下次正常周期不到一个周期间隔，同一批输入再跑一次会产出高度重复的结果 ⇒ 跳过（隔 7 天跑两次周深读＝花两次 token 拿一份内容）。
+   - **窗口本来就没多少料**：机器关机把窗口切得只剩两三天，周期报告的价值随窗口缩水。
+   - **状态型任务**：配置/技能/权限审计这类跑一次就是当前真值，下次正常跑自然覆盖，单独补不增值。
+   反之，**期间型**的协作复盘/商机盘点有独特窗口内容，丢了就是永久丢，值得补。
+3. **替用户定，不用反问**，但把「你要想补，说一声，两分钟能起」明说在后——不留悬空、也不擅烧 token。
+4. **根因修在参数上**：周任务加 `catch_up=true`（`cronjob action='update' job_id=<id> catch_up=true`），开机后会补跑一次。`jobs.json` 里该字段默认是 `None`，**不显式置 true 就不会补**。改完回读核实：
+   ```bash
+   python3 -c "import json;[print(j['job_id'],j.get('catch_up')) for j in json.load(open('/Users/bytedance/.hermes/cron/jobs.json'))['jobs']]"
+   ```
+   安全前提：补跑会落在非计划周/非计划时段，所以**只给自带期次/周号守卫的任务开**（双周任务自带 ISO 奇偶周判断，补跑跑错周会静默退出）；没有守卫的任务开 catch_up 会在错误的时间点真的产出并推送。
+
+### 外部哨兵来问「这期什么状态」：三表对账，别急着归因（2026-11-29）
+
+哨兵问「没看到回执，是没跑、发了没出来，还是没恢复」时，**三个表一起看**才有定论：
+
+```bash
+tail -8 ~/.hermes/cron/receipts.log        # ① 回执到底发过没有（最后一行的日期就是断点）
+python3 -c "import sqlite3;c=sqlite3.connect('/Users/bytedance/.hermes/cron/executions.db');print(c.execute('select job_id,status,claimed_at,finished_at,substr(error,1,80) from executions order by rowid desc limit 6').fetchall())"  # ② claim/start/finish + 原文错误
+grep -n "Stream stale\|Broken pipe" ~/.hermes/logs/errors.log | tail  # ③ 真因
+```
+
+判据：**`receipts.log` 没有该期条目 ⇒ 回执没发出去**（不是「发了没出来」）；`executions.status=failed` 才是跑了但失败。两者同时出现＝跑了、失败了、回执也丢了。
+
+本机指纹（2026-11-28/29 连续两天）：cron 报 `RuntimeError: agent reported failure` 或 `Operation interrupted: waiting for model response`，`errors.log` 同步出现 `Stream stale for 926s/944s (threshold 600s), model=deepseek-flash — Killing connection` + `Broken pipe`。→ 判定 provider 流卡死，不是任务本身坏；同一窗口内多个不同 job 一起挂（复盘/深读/认知对话）就是旁证。
+
+收尾三步：① 先探测 provider 是否恢复（流式首字节 <1s 即可用）；② `cronjob action='run'` 带**临时 prompt** 补跑（写明期次 + 原定时间 + 失败原因 + 成功后必须 `cron_receipt.sh ok 任务名 期次 补跑`），否则补跑出来的报告不知道该记哪一期、也不会发回执；③ 自己的状态回复也可能没投递成功——哨兵核不到就以它为准，直接补发，别争。
 
 **长跑进程卫生巡检（周期复盘时顺手做）**：`ps -eo pid,lstart,etime,command | grep -E "hermes|poll"`。除主 gateway 外，任何「预期短命却活了多天」的进程都要点名（实测：会议自动检测守护 `poll-v5.sh` 自 09-04 起跑了 21 天、10s 轮询）——是功能就留、是残留就停，别让它无声耗资源。
 
