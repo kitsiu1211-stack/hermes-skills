@@ -58,9 +58,12 @@ print(r.stdout)
 ## 第 3 步：核回执（不看调用返回 ok，要看 mentions）
 
 ```bash
-lark-cli im +messages-mget --as bot --message-ids <新的om_id> --json
-# 期望：thread_id=omt_xxx，mentions=[{"id":"ou_...","key":"@_user_1","name":"袁鑫杰"}, ...]
+lark-cli im +messages-mget --as bot --message-ids <新的om_id> --json \
+  --jq '.data.messages[0] | {thread_id, mentions: [.mentions[]? | {id, name}]}'
+# 期望：thread_id=omt_xxx，mentions 里两个 ou_ 都在
 ```
+
+**别直接 `json.loads(r.stdout)`**：mget 会连带返回整条话题上下文（实测单条响应 80KB），输出里还有前导行和多个 JSON 块，解析必炸 `Expecting value: line 18`。要么加 `--jq` 只取字段，要么用 `--format ndjson`。
 
 `mentions` 里每个人都在，才算真 @ 成功。`accessor` 报 'str' object has no attribute 'get' 只是解析脚本写错（mentions 结构是扁平 dict），不是投递失败。
 
