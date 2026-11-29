@@ -60,7 +60,21 @@ for r in d['data']['results']:
 **交付方式**：命中后按「无链接不交付 + 只交付用户要的 + 精选 1-3 条 + 每条附一句匹配理由」交付。
 如果材料是在出纪要卡片的同一步拿到的，**直接嵌进纪要卡片的最后一段**，不另发一条消息（用户不用切两次消息）。
 
-## 2. 实体确认：`calendar +search-event` 反查客户名
+## 2. 命中后读全文：`docs +fetch`
+
+搜到只是定位，**别拿摘要当结论**。读全文：
+
+```bash
+lark-cli docs +fetch --doc "<url 或 token>" --doc-format markdown --scope full
+```
+
+- flag 是 **`--doc`**，不是 `--url`（`--url` 会直接报 unknown flag，白跑一次）。
+- `--doc-format markdown` 出正文；`xml` 保留 DocxXML 结构和本地评论锚点。
+- `--scope` 可选 `full | outline | section | range | keyword`，长文档先用 `outline` 看骨架再用 `keyword` 定位，省 token。
+- 返回体是 `data.document.content`，正文里嵌着 `<cite doc-id=... title=...>` 的引用块——这些就是下一层要读的子文档，可以顺链继续挖。
+- 表格在 markdown 输出里是 HTML `<table>`，直接读即可，不要另找「表格版」。
+
+## 3. 实体确认：`calendar +search-event` 反查客户名
 
 ```bash
 lark-cli calendar +search-event --as user --query "<会议关键词>" --start <今天> --end <+7天>
@@ -70,7 +84,7 @@ lark-cli calendar +search-event --as user --query "<会议关键词>" --start <�
 - ❌ 反面做法：从字幕内容猜客户——字幕里提到的公司常是案例引用，不是会议对象。
 - **顺带查重复预约**：同一时段出现两个日程（官方预约 + 客户发起）很常见，发现后主动提醒用户清一个。
 
-## 3. 名字听不懂 / 对不上时：先怀疑转录
+## 4. 名字听不懂 / 对不上时：先怀疑转录
 
 会议字幕会把专有名词转错。对不上的名字先按「转录错字 → 口语简称 → 真名」三步试。
 实测一组（PLM 场景）见 `references/plm-windchill-material-bank.md`：`Winch` / `温琼` / `PC公司` / `PM系统` / `POM` → **PTC Windchill**；`参数李航` → **参数领航**（ISV）。
