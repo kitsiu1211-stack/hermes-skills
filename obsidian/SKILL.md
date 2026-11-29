@@ -86,6 +86,15 @@ Always use `## 关联主题` (not `## 关联`) for consistency.
 
 **主题编号铁律**：`concepts/` 下所有概念一律 `主题N-标题.md` 命名并编号，来源（文章提炼 vs 原创对话碰撞）不改变编号规则，编号 = 当前最大编号 + 1。禁止无编号概念文件。
 
+## 外部 Agent 读写口径（多设备/多 Agent 场景）
+
+主库（`~/Documents/Obsidian Vault/`）是 git 仓库 + rsync 到 My Great Vault 镜像。别处同步来的只读副本在 `~/Documents/Obsidian Vault-Export/`（每日同步）。
+
+- **读**：只读 `-Export` 副本，不要去读主库，避免和本机 Agent 抢文件/看半同步状态
+- **写**：只写主库的 `_inbox/`，格式见 `_inbox/README.md`；一个文件一件事，文件名 `YYYY-MM-DD--来源--主题.md`，必须有「原文出处」段，无出处不进库
+- **不碰**：`concepts/`、`Projects/` 等主库目录一律不改，合并和 commit 由本机 Agent 做
+- 判断当前机器是「本机 Agent」还是「外部 Agent」：看有没有写 `_inbox/_merged/` 的职责——外部角色永远只落 `_inbox/`
+
 ## Bulk Migration Pattern
 
 When migrating many notes at once (e.g., from an external document to Obsidian), use `execute_code` with `write_file` in batches:
