@@ -12,6 +12,7 @@ triggers:
 
 - **先加载此 skill，再处理任何链接**。不加载即处理 = 违规。
 - **卡片是唯一产出**。必须先构建 JSON → 立即发送 → 再用一句话告知已发。
+- **技术机制类必须带一个类比**。文章里出现模型架构、工程方案、协议、算法这类机制时，卡片必须有一句生活物件类比讲清「它怎么运作」，且不看原文能复述。只给数据（token 少 10-14%）和产品含义 = 没讲清，会被打回。参照 `explain-like-village-elder` 的量化前提 + S010 草稿纸三件套（一个具体的人做一件具体的事 / 一个成本约束 / 一句把黑话翻译回来的收尾）。
 
 ## 核心流水线
 
@@ -49,6 +50,9 @@ triggers:
 - 有「对你有什么用」吗？
 - 有禁用词（冒号/破折号/不是…而是…/路标词）吗？
 - 每块只讲一件事吗？
+- **是技术机制类文章的话，有生活物件类比吗？自己不看原文能复述机制吗？**
+
+**用户说「好复杂」「没看懂」「用小朋友能懂的讲」**：不要重发卡片，回一条**纯文字气泡**讲类比（卡片已经给过结构和数据，再发一张只会加重负担）。类比按 S010 三件套写，讲完停，不追加「要不要我再出一版卡片」这类追问。
 
 外派独立 Evaluator（高价值必做）：
 - delegate_task 起独立子 agent，上下文隔离，只看「卡片 + 原文全文」
@@ -73,6 +77,20 @@ Python json.dumps 构建。Header 用来源 + rank 的核心判断。3-5 个内�
 Python json.dumps 构建。Header 用来源 + 降秩后的核心判断。3-5 个内容块，用 hr 分隔。
 
 发 Home 私聊 `oc_e2f79ec1614a1efe1ebcd7c679bb45a8`。
+
+### 发送与回读（照抄，别自己拼命令）
+
+```bash
+# 卡片 JSON 先落文件（python json.dumps(card, ensure_ascii=False)）
+lark-cli im +messages-send --chat-id oc_e2f79ec1614a1efe1ebcd7c679bb45a8 --as bot \
+  --msg-type interactive --content @card.json --idempotency-key art-<slug>-<yyyymmdd>
+# 回读确认：msg_type 应为 interactive，content 以 <card title=... 开头
+lark-cli im +messages-mget --message-id om_xxx
+```
+
+- 子命令只有 `+messages-mget`，`+messages-get` 会报 unknown subcommand。
+- 发前对**序列化后的整份 JSON** 跑禁用词扫描（`：`、`—`、`而是`、`说白了`、`先说结论`、`值得注意`），header/subtitle 也算在内；命中一个就重写那一块，不要靠换句式糊过去。
+- 发言稿/发布会这类厂商主场文章，末尾加一块「口径提醒」（谁的主场、哪些数字是厂商口径、骨架能不能拿走），用户会拿这张卡片当对外材料的底稿。
 
 ### 输出铁律
 
