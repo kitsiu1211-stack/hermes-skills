@@ -192,6 +192,7 @@ git push origin main
 
 分类数组里**每个 skill 对象之间必须有逗号**，只有每类最后一条可以省略。少写一个逗号 → `<script>` 整块 SyntaxError → `renderAll()` 不执行 → **页面只剩 hero 和导航，一张卡片都不显示**（而且线上看上去「没报错」，很容易几周都没人发现）。
 
+- **追加新卡片时最容易踩同一个坑的镜像面**：原分类最后一条通常省略尾逗号，往它后面直接插新对象就变成「中间缺逗号」。插入脚本先给前一行补 `,` 再插（2026-11-29 实测：dev 与 tools 各中一次，`node --check` 报 `Unexpected token '{'`，线上页面只是空白）。
 - 2026-09-18 的线上版就有 2 处缺失（`wayfinder-requirements` 后、`skill-routing` 后），已修复。
 - 因此**「发布前 + 发布后」都要 `node --check`**，这是唯一能抓住这类静默失败的检查。
 
@@ -199,7 +200,7 @@ git push origin main
 
 ## Phase 5: 输出报告卡片
 
-🚨 **发送脚本只跑一次**：`lark-cli im +messages-send` 成功时 `message_id` 出现在输出 JSON 的 `data` 里，但 `_notice`（版本提示）会跟在后面。要判断成败就 `grep -o '"message_id":"[^"]*"'`，**不要在"看起来没输出"时重跑脚本** —— 2026-11-13 就这么在 Home 发了两张一模一样的同步卡。已重复发出时 cron 无人可确认，不自行撤回也不补解释，在最终回复里说明即可。
+🚨 **发送脚本只跑一次**：`lark-cli im +messages-send` 成功时 `message_id` 出现在输出 JSON 的 `data` 里，但 `_notice`（版本提示）会跟在后面；JSON 是 pretty 格式（冒号后带空格），grep 要写 `grep -o '"message_id": "[^"]*"'`，否则发成功了也匹配不到。**发送一律带 `--idempotency-key`**（如 `skill-sync-2026W48`），误重跑只会返回同一个 message_id，不会出第二张卡。**不要在"看起来没输出"时裸重跑脚本** —— 2026-11-13 就这么在 Home 发了两张一模一样的同步卡。已重复发出时 cron 无人可确认，不自行撤回也不补解释，在最终回复里说明即可。
 
 发送到飞书 Home 频道：
 
