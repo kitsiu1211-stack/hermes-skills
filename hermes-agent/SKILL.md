@@ -529,6 +529,33 @@ stt:
 
 Voice commands: `/voice on` (voice-to-voice), `/voice tts` (always voice), `/voice off`.
 
+### Custom TTS / STT providers (any HTTP API, no plugin needed)
+
+Beyond the built-in backends, any shell command can serve as a TTS or STT provider — useful for an in-house API, a CLI binary, or a provider Hermes doesn't ship (DeepSeek,火山/豆包, local models).
+
+```yaml
+tts:
+  provider: mytts                 # select it like a built-in
+  providers:
+    mytts:
+      type: command
+      command: bash /path/to/tts.sh {input_path} {output_path}
+      format: mp3                 # output container
+      voice_compatible: true      # send as a voice note where the platform supports it
+stt:
+  provider: myasr
+  providers:
+    myasr:
+      type: command
+      command: bash /path/to/asr.sh {input_path} {output_path}
+```
+
+- Placeholders are shell-quoted for their position in the template: TTS → `{input_path}`/`{text_path}`, `{output_path}`, `{format}`, `{voice}`, `{model}`, `{speed}`; STT → `{input_path}`, `{output_path}`, `{output_dir}`, `{format}`, `{language}`, `{model}`. An STT command writes the transcript into `{output_path}` (or prints it).
+- A built-in provider name always wins over a same-named entry under `providers:` — never name a custom provider `edge`, `openai`, `elevenlabs`, `xai`, `mistral`, `neutts`, `piper`.
+- `hermes config set` rejects these paths as unrecognized keys (`tts.providers.<name>.type`); add `--force` to write them. The `Did you mean: providers.<name>.command` hint is path-string noise — don't move anything to top level. `hermes config unset` has no `--force` flag; it deletes a custom provider block directly.
+- Provider config is read at process start, so a new provider needs a gateway/session restart before it's used. Verify in this order: run the command template by hand first (synthesize → transcribe back round-trip), then restart, then exercise the `tts`/STT path through Hermes itself.
+- Do the API's own limits inside the wrapper, not in the agent loop: chunk long text under the vendor's per-request cap and concatenate with `ffmpeg -f concat`; transcode and slice long audio for ASR rather than failing the whole file.
+
 ---
 
 ## Spawning Additional Hermes Instances
@@ -845,6 +872,8 @@ Common gateway problems:
 - **Fetch truncation ("N bytes of body are still expected") is usually the remote, not GitHub.** If `origin` points at a mirror/proxy, there is no `--source` flag to switch per-run: verify upstream reachability (`curl -sS -o /dev/null -w '%{http_code}' --max-time 12 https://github.com`) and, from `~/.hermes/hermes-agent`, `git remote set-url origin https://github.com/NousResearch/hermes-agent.git`, then rerun. macOS has no `timeout` binary — bound network probes with `curl --max-time` or `git -c http.lowSpeedTime`.
 - **Launch detached, with a grace delay.** macOS has no `setsid`; use `subprocess.Popen([...], start_new_session=True, stdin=DEVNULL)` and prefix the command with `sleep 20; exec hermes update --yes` so your final reply leaves before the gateway dies. Write stdout/stderr to `~/.hermes/logs/update-<stamp>.log`.
 - **Send the heads-up through the platform CLI** (`lark-cli im +messages-send --as bot ...`), not the normal reply path — the gateway may already be down when a reply would be delivered.
+- **The date in `hermes --version` is a code-line label, not a release date.** `v0.23.1 (2026.9.24)` can stay unchanged for weeks because the tag-refresh step fails (`Could not refresh release history ... fetch --unshallow`) or because a same-named local tag blocks it (`! [rejected] v2026.9.24 ... would clobber existing tag`). When asked "is <date> the latest version", answer from the release feed, not that parenthesised date: `curl -sS --max-time 20 'https://api.github.com/repos/NousResearch/hermes-agent/releases?per_page=3' | grep -E '"(tag_name|published_at)"'`.
+- **`Already up to date!` means "matches the latest stable tag", not "matches upstream main".** A fork checkout carries its own commits, so `git rev-list --left-right --count HEAD...origin/main` can show a huge upstream count that the stable track never merges. Report the two facts separately (on latest stable release / N commits behind upstream main) instead of calling the install stale or current on one signal.
 - **Report the version, not the adjective.** After the restart, read `hermes --version` and quote it; "updated" is a claim, a version string is evidence.
 
 Full recipe, detached launcher and completion-watcher: `references/update-on-live-gateway.md`.

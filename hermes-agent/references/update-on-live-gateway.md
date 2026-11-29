@@ -119,6 +119,31 @@ grep -c "feishu.*connected" ~/.hermes/logs/gateway.log  # platform actually came
 
 Report the version string and the platform state. A restart that comes back with no messaging adapters loaded looks identical to success from the version string alone — confirm the platform line too.
 
+## Version labels vs release versions
+
+`hermes --version` prints `vX.Y.Z (YYYY.M.D)`. The parenthesised date is the code line the build came from, and it goes stale for two reasons visible in `update.log`:
+
+- the tag refresh fails (`Could not refresh release history ... fetch --unshallow --filter=blob:none ... refs/tags/v*` returns non-zero), and the updater itself logs `the version label may be stale or unknown until the next update`;
+- a fork checkout already holds a tag of the same name, so the fetch is rejected: `! [rejected] v2026.9.24 -> v2026.9.24 (would clobber existing tag)`.
+
+Answer version questions from the release feed, never from that date:
+
+```bash
+curl -sS --max-time 20 'https://api.github.com/repos/NousResearch/hermes-agent/releases?per_page=3' \
+  | grep -E '"(tag_name|published_at)"'
+```
+
+`tag_name` is the version to quote (`v0.23.1`), `published_at` the real release date.
+
+`Already up to date! [main @ <sha>]` after a successful fetch means the checkout matches the release it tracks — not that it contains upstream `main`. Check both sides explicitly:
+
+```bash
+git rev-list --left-right --count HEAD...origin/main   # <local-ahead> <upstream-ahead>
+git log -1 --format='%ci %h %s' HEAD; git log -1 --format='%ci %h %s' origin/main
+```
+
+Local-ahead commits are carried fork fixes; upstream-ahead commits are post-release work the stable track does not merge yet. Report them as two separate facts, and note that an update which only syncs skills, cua-driver pins and restarts the gateway is still a successful run with no version bump.
+
 ## Pitfalls
 
 - Never report "updated" from the updater's exit code; the version string is the only evidence.
