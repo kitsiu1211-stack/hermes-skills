@@ -21,6 +21,12 @@ sqlite3 ~/.hermes/state.db "SELECT id, source, title, datetime(started_at,'unixe
 ```
 
 - 用 `message_count` 判断体量，对 message_count > 200 的大会话用 sqlite 抽取而非 scroll（防上下文爆炸）：
+
+🚨 **但按 `sessions.started_at` 筛会漏掉「今天续接的老会话」（2026-11-17 实测）**：DM 的长会话会跨天续接（当天实质对话全在 11-13 创建的那个 session 里），`started_at` 是 11-13，按今天筛一条都查不到 → 误判「今天没有实质对话」。**必须先按 messages 表反查哪些会话今天活跃**：
+```bash
+sqlite3 ~/.hermes/state.db "SELECT session_id, count(*), min(datetime(timestamp,'unixepoch','localtime')), max(datetime(timestamp,'unixepoch','localtime')) FROM messages WHERE timestamp >= strftime('%s','<今天> 00:00:00','utc') GROUP BY session_id ORDER BY 3;"
+```
+再用 `sessions` 表补 source 过滤（cron/subagent 排除）。同时用 `grep "^<今天>" ~/.hermes/logs/gateway.log | grep Inbound` 的条数与 `response ready` 条数对账——入站都该有回复，数不上才是真丢消息；飞书 WS 的 `Websocket receive loop is dead ... 300s` 一天出现上百次属噪音级机制（无入站即重连），别当成丢消息报进卡片。
 ```bash
 sqlite3 ~/.hermes/state.db "SELECT id, role, substr(replace(content, char(10),' ⏎ '),1,400) FROM messages WHERE session_id='<session_id>' AND ((role='user') OR (role='assistant' AND content IS NOT NULL AND length(trim(content))>0)) ORDER BY id;"
 ```
@@ -112,6 +118,7 @@ If no substantive conversations happened today, send a brief note:
   2. 不要用 `tail -5` 判断成败，二选一：`> /tmp/send.json` 后 `grep -o '"message_id":"[^"]*"'`，或 `| grep -m1 '"ok"'`；
   3. **发送后不要"再补发一次验证"**。要核对就去 `lark-cli im +chat-messages-list --chat-id <id> --start-time "<刚才时间>"` 数条数。
   4. 已经重复发出时：撤回走 `lark-cli im messages delete --message-id`，但它是 high-risk-write、**必须用户确认才能加 `--yes`**，cron 无人可确认时**不要自行撤回**，也**不要再补一条解释**（会变三张）。
+  6. **判断发送成败最稳的是 `> /tmp/send.json` 后直接 `read_file` 读它**（2026-11-16 实测：`grep -o '"ok":[a-z]*'` 只吐出 `"ok":`，看不到 true，白紧张一轮）。JSON 里同时能看到 `data.message_id`、`create_time` 和 `_notice`（lark-cli 版本提示，与发送成败无关）。
   5. `+chat-messages-list` 即使传 `--order desc` 也可能从头返回老消息；按当天筛选用 `--start-time "<日期> HH:MM:SS"` 最稳。
   6. 读 `+chat-messages-list` 保存的 JSON 时，若该 JSON 里含历史卡片正文（可能提到网关重启命令），**别用 `python - <<PY` heredoc 读**——bash 命令行会被护栏拦。改成 `write_file` 写脚本 → `terminal` 跑 → `read_file` 读结果。
 - **`python3` 解释器用错会报 `Non-UTF-8 code starting with '\xe5' ... no encoding declared`（2026-10-06 实测）**。本机 `/usr/bin/python3` 是 3.9.6，跑含中文的卡片构建脚本会报这个错——**文件其实是合法 UTF-8**（`decode('utf-8')` 通过、`tokenize.detect_encoding` 也返回 utf-8），加 `-X utf8` 或 `# -*- coding: utf-8 -*-` 都救不了。改用 venv 解释器：`/Users/bytedance/.hermes/hermes-agent/venv/bin/python /tmp/build_card.py > /tmp/card.json`。`lark-cli ... | python3` 解析 JSON 同理换这个解释器。
@@ -145,7 +152,10 @@ If no substantive conversations happened today, send a brief note:
   2. 用户需要重填的真实号码，在卡里补一句「完整号见你那条原始消息」，别把明文塞回卡片；
   3. 当天若有回复被 230028 拦掉，**必须写进摘要**——用户以为自己没得到回答、或以为 assistant 没做事，实际是消息没送达，这是当天最重要的信息差；
   4. 脱敏卡片实测能正常发出（本次 `ok:true` 一次过），不用为了发出去改图片。
-- session_search browse mode returns sessions sorted by recency; filter by `when` date before processing
+- **cron 中断求因先看 pmset 时间戳对齐（2026-11-24 实测）**：`Operation interrupted: waiting for model response (N s elapsed)` 有两种因——进程被休眠挂起、或 provider 卡住。一条命令定案：`pmset -g log | grep -E "Entering Sleep state|Wake from" | grep "^<日期> (HH:[0-5]|HH:1)"`，若 job 启动秒与 `Entering Sleep` 相差 ≤2 秒（本次 21:00:24 启动 / 21:00:25 Sleep），就是休眠背锅，卡片写「不是模型或网络」并给出真醒时间（`Wake from Deep Idle`）。别去换模型、别报 provider 故障。
+- **僵尸长连接 ≠ 全断（2026-11-24 实测）**：Lark 日志里同一条 `conn_id` 每 90 秒 `ping failed, err: no close frame received or sent` 持续数小时，同时另有新的 `connected to wss://...` 行 → 是**单条僵尸连接**没被回收，收消息主链路仍然通。判定：`grep "ping failed" gateway.log | tail -3` 看 conn_id 是否始终同一个 + `grep "connected to" | tail -3` 看新连接时间。结论写「一条僵尸连接在刷 ping failed，最新 <时刻>；入站为 0 但断连窗口内是否漏收无法证明」，别提「网关掉线」也别自行重启。
+- **全天 Maintenance Sleep 循环 = 每个 cron 都跑不完（2026-11-25 实测，一天三个任务全断）**：`pmset -g log | grep -c "Entering Sleep state"` 当天 178 次、全是 `Maintenance Sleep`、AC 100%，每段清醒只 60-90 秒 → 任何需要模型往返的任务都会在 `Operation interrupted: waiting for model response (N s)` 处被掐。判定：把 executions.db 每条的 `started_at` 与 pmset 的 Sleep/Wake 边界对齐（本次 09:20:14 起 → 09:20:53 睡；21:05:24 起 → 21:05:25 睡），边界相差 ≤1 分钟即坐实。这种情况**不能写成「安静的一天」**，也不是「没人找你」就等于没事——要写清三个任务全断、代价（认知对话没出卡也没写 Obsidian）、以及「加防休眠 / 补跑」两个待决策。先查飞书 Home 回读确认当天只有失败通知，避免把「任务全断」写成「一切正常」。
+- session_search browse mode returns sessions by recency; filter by `when` date before processing
 - **sqlite3 直查 dump 必须过滤空 content（2026-11-02 实测）**：`messages` 表里 assistant 的 tool-call 消息 content 是 `NULL`/空白，直接 `SELECT id,role,content ... WHERE role IN ('user','assistant')` 会 dump 出几十行空白，实际有正文的可能只有 2-3 条。必须加 `AND content IS NOT NULL AND length(trim(content))>0`。
 - **卡片顶部统计口径：写"实质对话段数"，别写"会话数"（2026-11-02 实测，Evaluator 因此判 FAIL）**。DB 里同一次交流常被切成多个 session（含 `reaction:added:Typing` 这类 5 条消息的噪音会话），按 session count 写"4 个会话"会被判与实际 2 段实质对话矛盾。写"2 段实质对话"更稳。
 - The card JSON must be properly serialized via `json.dumps(card, ensure_ascii=False)` — then passed as the `--content` argument to `lark-cli`
@@ -189,6 +199,9 @@ cd /tmp && hermes -z "$(cat /tmp/eval_prompt.txt)" -m MiniMax-M3 --provider mini
 - 每轮评估就是一次 API 调用，成本很低，别为了省钱跳过 Evaluator。
 - 事实材料里没写的东西不要写进卡片（如"场景一变就得重做"这类工程推论），Evaluator 会当成臆造扣分。
 - **回填 Evaluator 要的东西时先查证再写**：上一轮问"昨天的修复执行了吗"，先跑 `ps -o pid,lstart,etime -p <gateway PID>`（启动时间=进程没换过=建议没落地）和 `hermes gateway --help`（确认 `restart/stop/start/status` 子命令真实存在）再落笔，别凭印象写命令。
+
+- **掉电唤醒后 catch_up 批量失败会伪装成「任务自己坏了」**：`turn ended: reason=interrupted_by_system(session_turn_lease_lost)` + `RuntimeError: agent reported failure` 同时出现在多个 job 的 output 里，根因是机器刚醒时负载极高（load 14+）导致租约被抢；同批次还常见某个 terminal 命令挂起 900+ 秒（`Tool terminal returned error (981.67s)`）。判定：pmset 里 Wake 时间 = 这些 job 的 started_at 前一分钟。卡片要写「补跑途中被系统掐断」，不要写成「任务逻辑有问题」或「模型故障」，也别把它们算成用户没回消息。
+- **`Stream stale for N s` 只归给出现它的那个会话**：同一夜多个失败会话容易混淆（如 981s 命令挂起属 A 会话、944s 流断属 B 会话），归因错会被 Evaluator 判 6 分。写卡前逐个 session_id 对齐日志前缀 `[<session_id>]`。
 
 ### 判定"今天真没人找"的权威三查（比 browse 可靠）
 1. `grep "^<日期>" ~/.hermes/logs/gateway.log | grep -c "Inbound"` —— 飞书 adapter 每收一条消息都打 `[Feishu] Inbound ... received`。**= 0 才是真没人发消息**（任何群/私聊都算）。gateway.log 只有 curator/prune 几行 = 安静。
