@@ -61,6 +61,14 @@ session_search(query="<客户名/事项关键词>", sort="newest")
 - **只在无产出时才跑全流程**；无产出时按该领域的标准流程走。
 - 领域细节不属于本 skill：会议入会/纪要流程见用户自有技能 `feishu-meeting-listen`（要让它可被自动维护，先 `hermes curator adopt feishu-meeting-listen`）。
 
+## 变体：同一段用户消息原样重投
+
+用户 DM 里同一段话逐字重复到达（见过连发三次），那是平台重投，不是催你，也不是新问题。处理顺序：
+
+1. 先查会话库确认自己回过没：`SELECT role, substr(content,1,80), timestamp FROM messages ORDER BY timestamp DESC LIMIT 10`（state.db 只读挂在 `~/.hermes/state.db`）
+2. 已回过就**不再复述内容**。一句「这条回过」+ 一个新的下一步（待办/可选项），或者直接静默
+3. 同一段答案发两遍，用户读到的是「你没记住」，比不答更差
+
 ## 变体：同一份共享文档被两个会话同时写（2026-10-28 实测）
 
 重复不只发生在**交付物**（卡片/日程），也发生在**中间产物**：路由表、规则文档、知识笔记。同一批次里另一个会话和我在改同一份 Obsidian 笔记，`patch` 直接报：
