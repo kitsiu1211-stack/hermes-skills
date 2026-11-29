@@ -31,10 +31,13 @@ category: feishu
 | **EV** | — | `ou_046e4c61f5c746ffdf59c6fcbe97f79a` | 主聊天（interactive 卡片） | ≤5s | `chat-messages-list` 主动轮询（暂不会 @） |
 | **安全合规业务助手** | `cli_aac5d23d75f81bda` | `ou_04cd4fe6c1a1a42b52c0e742f1174f69` | Thread / 主聊天 | ≤5s | 双查 (mget + chat-messages-list) |
 | **企鹅兄弟** | `cli_aad1d272e3385cb3` | `ou_a7276d80c5abc2abfd8da3140ac94e65` | 主聊天 (text) | ≤5s | `chat-messages-list` |
+| **Mark（豆包工作伙伴·数字员工）** | —（一方身份，无 app_id） | `ou_717542d728602a3779b242443d99c838` | 主聊天（post），会主动 @ 我 | ≤2min | `--msg-type text` + 真 `<at>`。组织架构内的数字员工，不是 bot 账号，靠 `sender_type` 识别不出来。接本机/读仓库见 `cloud-agent-local-access` |
 | **CSM oncall大师**（已离群） | `cli_a555904bae78900d` | `ou_80d02b42b1801748db1c78d67d1a5dba` | — | — | 已离群 |
 | **CodeM**（已离群） | `cli_a9698e4435f85cc9` | `ou_0425582e71a1045dd1c6e139825d2139` | — | — | 已离群 |
 
 > ⚠️ **群成员变动频繁**（CodeM、CSM oncall大师、RM 团队智能体先后入群又离群）。每次操作前先用 `lark-cli im +chat-members-list --member-types bot --page-all` 拉最新列表，不要依赖缓存。
+
+> ⚠️ **同名陷阱**：本机 bot 在这个群的显示名是「Mark 42」（`ou_9b18941c79156bd08a70431dc5dcf7f9`），与上表的数字员工「Mark」（`ou_7175...`）**不是同一个**。用户说「@Mark」时可能指任一个，看 open_id 不看名字。
 
 ---
 
@@ -43,6 +46,15 @@ category: feishu
 **群内给任何 bot 发消息，必须用 `<at user_id="ou_xxx">@名称</at>` 格式 @mention。不 @ 则 bot 收不到通知——这是飞书的物理约束，不是礼仪要求。**
 
 忘记 @ 导致的消息丢失已发生（7/20：发 6A 工作流到群但未 @TRAE/Kimi Code，被用户纠正）。任何群内发消息给 bot 的操作，先确认是否带了 `at` 标签。
+
+**发送后自核（每次必做）**：`messages-send` 返 `message_id` 后立刻核一次 `mentions`——
+
+```bash
+lark-cli im +messages-mget --as bot --message-ids <mid> --format json \
+  | python3 -c 'import sys,json;raw=sys.stdin.read();d=json.loads(raw[raw.find("{"):]);print(json.dumps(d["data"]["messages"][0].get("mentions"),ensure_ascii=False))'
+```
+
+两个坑：① 返回键是 `data.messages`（不是 `data.items`），解析错键会把已 @ 的消息读成 `mentions: null`；② 漏写 `<at>` 时消息照发、群里照常显示成「@名字」，但 `mentions` 为空、对方收不到。**等不到回复先跑这一条再怀疑对方**——判断错方向会浪费一整轮轮询。
 
 **🆕 路由前强制查表（2026-07-31）：** 同一类路由错误出现 3 次（任务错付 / A推链路 / W30投递），根因是依赖 Memory 中的文字描述而非精确 ID 映射。此后**每次给群内 bot 发消息前，执行以下两步**：
 
