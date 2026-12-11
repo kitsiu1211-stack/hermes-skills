@@ -117,8 +117,9 @@ public 仓里 `clients/` 不存在是设计，不是 bug；`index.md` 没有客�
 
 ### 外部/云端 Agent 接入：只读镜像，先挑通道
 
-云端数字员工（豆包工作伙伴 Mark 这类）没有本机文件系统，通道选择见 `cloud-agent-local-access`。**主库本来就推到一个公开仓（`kitsiu1211-stack/obsidian-project-hub`），所以「让对方读知识」根本不用开本机权限**：对方 curl `raw.githubusercontent.com/<owner>/<repo>/main/<path>` 取单篇、`api.github.com/repos/.../contents/<dir>` 列目录即可（实测取全文 0.39s、列 `concepts/` 38 个文件名 3s 级）。要不要升级到整机通道，只取决于对方是否要写。
+云端数字员工（豆包工作伙伴 Mark 这类）没有本机文件系统，通道选择见 `cloud-agent-local-access`。**注意主库已转 private，外部 Agent 读的是公开白名单仓 `kitsiu1211-stack/obsidian-agent-export`**（不是主库本体）：对方 curl `api.github.com/repos/<owner>/<repo>/contents/<dir>` 列目录、`raw.githubusercontent.com/<owner>/<repo>/main/<path>` 取单篇即可。要不要升级到整机通道，只取决于对方是否要写。
 
+- **要读私有目录（如 `飞书经历/`）只能用私有仓只读凭证**：这类目录本来就不在公开白名单里（含客户与内部口径，设计上不外发），所以公开仓那条路走不通。可照抄的三步：① GitHub → Developer settings → Fine-grained tokens；② Repository access 只选 `obsidian-project-hub`，Permissions 只给 **Contents: Read-only**，有效期 30 天（到期前提醒用户续）；③ 用户自己生成后**私聊发给对方 Agent**——凭证永不进群、不进任何笔记。别用 classic PAT（仓库粒度粗），也别提「开整机权限」当替代。
 - **公开范围先盘一遍再给出去**：`gh repo view <repo> --json visibility` + `gh api repos/<owner>/<repo>/contents/ --jq '.[].name'`。`clients/`（客户档案）、`reviews/`（周复盘）、`raw/`（原始记录）在公开仓里等于公网可读，给只读访问前要么剔出，要么另建一个只含 `concepts/` `docs/` `builders/` `index.md` 的导出仓。
 - **读法约定落在库内**：`docs/外部Agent读法.md` 写清目录结构、`主题N-标题.md` 编号铁律、先读 `index.md` 再读单篇（别整库 dump）、API 未认证 60 次/小时、只读不 push、`clients/`+`reviews/`+`raw/` 引用必须「某+行业+企业」匿名化。**不要命名为 `AGENTS.md`**——受保护文件名，写入会被拦。
 - **真要给机器权限时才建导出目录**：`~/Documents/Obsidian-Export/`（与主库并列、无空格），`rsync -a --exclude='.git' --exclude='.obsidian' --exclude='_inbox/'` 单向过去；它由 `obsidian_agent_export.sh` 和公开仓一起产出，共用那个 08:00 的 cron（`no_agent` + `deliver=local`，不往群里发噪音）。不要再单独写一个 `obsidian_export_sync.sh` 各跑一套——两套 rsync/推送会互相盖。外部 Agent 拿到的是**整机 shell，没有目录粒度**，所以别拿导出目录当安全边界，公开仓那条才是。
