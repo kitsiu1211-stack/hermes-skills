@@ -88,8 +88,9 @@ description: 每天早上9点从 Obsidian 知识图谱选取应复习的概念�
         and s.source not in ('cron') and m.content not like '%[IMPORTANT%' \
         order by m.timestamp desc limit 40;"
      ```
-     近 7 天会话清单：`select id, source, datetime(started_at,'unixepoch','localtime'), message_count from sessions where started_at > strftime('%s','now') - 7*86400 order by started_at desc;`
-     过滤 `source not in ('cron')` 和 `content not like '%[IMPORTANT%'` 可去掉 cron 噪音，剩下的就是用户真实发言。
+     - 近 7 天会话清单：`select id, source, datetime(started_at,'unixepoch','localtime'), message_count from sessions where started_at > strftime('%s','now') - 7*86400 order by started_at desc;`
+        过滤 `source not in ('cron')` 和 `content not like '%[IMPORTANT%'` 可去掉 cron 噪音，剩下的就是用户真实发言。
+      - **⛔ 别全树 grep**：`grep -rln "关键词" ~/.hermes ~/Documents/Obsidian\ Vault` 会扫到 logs/、backups/、node_modules/、hermes-agent/website/，实测 180s 超时。要查某个说法（如规则名）是否存在，用 `search_files(path=..., pattern=...)` 并限定 `--include="*.md"`，或先 `cd ~/.hermes && ls *.md skills` 缩小范围；日志里能命中的多为历史回显，不算证据。
    - 找到 1-3 篇最近的文章/分享，记录其主题
    - **如果返回结果全是 cron 会话（无用户驱动对话）**：说明用户近期未分享文章。这是正常情况，碰撞层改用概念自身材料（关联主题、历史对话中的案例）来构造问题，不编造文章引用。
    - **最佳替代碰撞素材是用户近期的实际工作**：先 `session_search(sort='newest', limit=3)` 浏览近几天会话，提取用户正在做的项目、规划、与人协作的主题。用户自己正在做的事是最有吸引力的碰撞材料——远比抽象关联主题更具体、有共鸣。应当优先用 session_search 挖掘用户最近议题，再回退到概念自身的关联主题。
@@ -444,6 +445,7 @@ footer: Hermes · 每日认知对话
 3. **不确定就说「我不确定」**：如果 session_search 找不到相关文章，跳过碰撞层，不要说「你最近分享了……」
 3b. **⛔ 不得把「事后的修复」写成「当时生效的原因」**（2026-11-15 独立评审抓出的真错）：复盘文档里记录的往往是「后来怎么修的」，它**不证明**当时那句反馈生效了，也不证明修复是那一刻做的。写碰撞时只能写「三遍一样的话没改变系统行为；真正改变行为的是那行停止条件」，不能写「第三遍才生效，因为有人写成了 exit 0」。**修发生在事后 ≠ 它解释了当时的因果。** 这类补全叙事是自评抓不到的头号失实。
 3c. **纵深类比的史实不必出自用户事实清单**：类比用的是公开历史，要求它也出现在「用户事实材料」里是评分口径过严，会把所有纵深错杀。但**具体数字与年份必须自己核准**（创立年、倒闭年、关键人物职责）。评估时对这条要主动向 Evaluator 说明，避免它机械扣分。
+3d. **⛔ 主体归属核对（2026-11-30 独立评审抓出）**：写「你做的」「你写的」「你说过」之前，必须确认那条消息、那个动作的主体是用户本人。飞书群的 `role='user'` 记录里混着其他 Agent 的自报（如「哨兵已建，job xxx」），Agent 自己加的机制写成用户所写就是硬伤。判据：只有短、带第一人称指令、像人在拍的（「mark 觉得需要就补」「mark 来决定」）才算用户原话；带「已建」「已落地」「按你说的」的自述一律记成 Agent 行为。同时注意：**用户批了护栏 ≠ 用户写了那行判据**。
 4. **概念摘要从 Obsidian 拿**：不凭记忆写摘要，必须实际读取文件
 
 ## 常见执行问题
