@@ -152,6 +152,37 @@ lark-cli im +messages-mget --as bot --message-ids <message_id> --format json
 
 ---
 
+## 读/回一整个话题（实测配方）
+
+`+chat-messages-list` **不返回话题消息**（用 `thread_id` 过滤会得到空结果，很容易误判成「对方没回」）。要读话题必须用 `+threads-messages-list --thread-id omt_xxx`。
+
+三件事一气做完：
+
+1. **用 `-q` 取 TSV，不要直接吃整段 JSON。** 直接输出 `--format json` 有时被折叠成 `{"total":N,"shown":N,"items":["?","?",…]}` 这种摘要（内容全丢，看着像没数据）；加 `-q` jq 表达式或管道截取就正常。固定写法：
+
+```bash
+JQ='.data.messages[] | [.create_time, .sender.name, .message_id, ((.content//"")|gsub("\\n";" | ")|.[:300])] | @tsv'
+lark-cli im +threads-messages-list --as bot --thread-id omt_xxx --order desc --page-size 10 \
+  --format json -q "$JQ" 2>&1 | head -12
+```
+
+2. **回进同一个话题**：`+messages-reply --message-id <对方那条 om_id> --reply-in-thread --msg-type text --text '...'`。带 `--idempotency-key`（如 `w48-decisions-2026-11-29`）防重发。发完 `mget` 一次，核 `mentions` 非空**且 `thread_id` 等于目标话题**——@ 对了但落错地方的失败方式很常见。
+
+3. **轮询等回复**：`sleep 20` × 6~10 轮，每轮按 `create_time >= 发送时刻` 过滤自己那条，挑出对方向的新消息（对方是 user 型数字员工时看 `sender.name`/`sender.id`，不要靠 `sender_type`）。命中就停，别无限轮。
+
+`omt_` 是客户端话题号；要拿「话题根消息 id」（cron `deliver` 的第三段要这个）用 `--order asc --page-size 1` 取第一条。
+
+## 用户把决定外包给对方 Agent：『你去跟 X 对一下，它觉得需要就做』
+
+这不是让你征求意见，是把**决策权连同执行权**一起转给对方。闭环四步，别走样：
+
+1. **先核已完成状态，再报结论。** 用户列的几条里往往已经有一条被上一轮补跑做掉了（台账 `receipts.log` / GitHub / 产物目录都能自证）——先查，再在回复里写「这条已完成 + 凭证 id」，别重复跑一遍。
+2. **一条消息把问题问完，每条都给出「你判 → 我执行」的动作面**：事实 + 选项 + 代价 + 我判完之后会做什么。分几条发会把对方拖进往返。
+3. **回收后照对方的护栏落地，不要自己加码。** 对方说「只补一次、不许重试」就照写进任务 prompt；对方说「先实测再固定」就先实测、不要把正式任务直接切过去。
+4. **落地完把「做了什么 + 凭证 + 还没做」三件事各归位**，并明确哪一项还在等实测/等批复——别把「已决定」说成「已生效」。
+
+---
+
 ## 🚨 材料筛选整理（核心步骤）
 
 **从 ISV/样板间拿到材料后，禁止直接转发。必须先筛选再交付。**
