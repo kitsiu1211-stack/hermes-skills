@@ -30,6 +30,15 @@ And use it for the **reverse** — the user says "关闭掉吧" / "帮助不大"
 2. **Read the REAL error** — cron run output is saved at `~/.hermes/cron/output/<job_id>/<YYYY-MM-DD_HH-MM-SS>.md`. Tail it; the actual exception is at the bottom (e.g. `RuntimeError: Non-streaming API call timed out after 600s with no response`). The delivery message only carries the error class, not the detail — always check the file.
 2.5 **先查产物，再决定重跑** — 判失败不等于没干活。看 `~/.hermes/cron/output/<job_id>/` 最新文件：若产物已完整落盘（如 30KB 卡片稿），失败只发生在「模型收尾/交付」环节，**补发原文即可，整任务重跑等于白烧一遍 token 且可能二次卡死**。反例（2026-W48 周深读）：产物 10:52 已生成，任务判失败、卡片和回执都没发，外部哨兵按「无产物」记账——对账时口径就错了一档。
 
+2.6 **投递真相只看 `deliveries.db`，`executions.delivery_outcome` 会说谎；补跑/补发前必须先回读目标会话。**
+   - `~/.hermes/cron/deliveries.db` 的 `status` + `error` 是唯一可信投递记录；2026-W49 实测 11-30/12-01 共 9 次 `executions.delivery_outcome='delivered'` 而 `deliveries.status='failed'`（Feishu 发送返回非 JSON，`Expecting value: line 1 column 1`），那两天消息一条没到，没人发现。
+   - 哨兵/补跑前先 `lark-cli im +chat-messages-list --chat-id <目标群> --as bot` 回读目标时间窗是否已有该卡：主任务常「卡片已送达、模型收尾才失败」，无条件重跑会**同一天发两张卡 + 双倍 40KB token**（W49 连续 4 天发生）。已送到 → 只补回执，不重跑。
+   - 排障顺序因此变成：产物 → 投递 → 送达回读，三者都 OK 才判「真失败」。
+
+2.7 **`sessions.end_reason='cron_complete'` 是第三个会说谎的字段——它只代表回合结束，不代表有产出。** 2026-11-24→12-04 的 10 天里，48 轮有产出的 cron 会话有 19 轮（约 40%）最后一条 assistant 消息是 `Operation interrupted: waiting for model response`，全部记成 `cron_complete`。多数是「卡片已发、收尾被打断」，但有一轮自我改进复盘整轮蒸发：它的唯一产出是改文件和写光标，全排在回合末尾，被打断后一个字没落、卡片没发，直到下次运行窗口从 4 天翻成 10 天才被人发现。
+   - 判「这轮跑过没有」只能看两样：目标产物 mtime（`stat -f %Sm <文件>`）、卡片 message_id 回读。`end_reason` 和 `last_status` 都不算。
+   - 自己设计 cron 任务时，收尾必须留一个可外部验证的产物（文件 mtime / 光标文件 / 回执），并且写在起始步骤之前能算出「上一轮是否真的落过东西」。纯对话型产出（只靠一条消息交付）的低频任务，天生没有自证能力。
+
 3. **Classify**:
    - `provider timeout` / `Non-streaming API call timed out` → provider-side stall (slow/no response). Fix: fallback chain (below). The 600s threshold is the hard interrupt; a healthy provider answers in seconds.
    - `Response remained truncated after N continuation attempts` → same root cause as provider timeout (provider stalled on initial call, returned a partial reply after retry, Hermes tried to continue and the response kept getting truncated). Apply the same fix path: fallback chain + sentinel watchdog. **Do NOT immediately re-run — probe first** (Pitfalls).
@@ -461,7 +470,7 @@ python3.11 -c "import sqlite3,os;c=sqlite3.connect('file:'+os.path.expanduser('~
    - **同质**：离下次正常周期不到一个周期间隔，同一批输入再跑一次会产出高度重复的结果 ⇒ 跳过（隔 7 天跑两次周深读＝花两次 token 拿一份内容）。
    - **窗口本来就没多少料**：机器关机把窗口切得只剩两三天，周期报告的价值随窗口缩水。
    - **状态型任务**：配置/技能/权限审计这类跑一次就是当前真值，下次正常跑自然覆盖，单独补不增值。
-   反之，**期间型**的协作复盘/商机盘点有独特窗口内容，丢了就是永久丢，值得补。
+   反之，**两类必须补**：① **期间型**——协作复盘/商机盘点，窗口内容独一无二，丢了就是永久丢；② **增量窗口型**——同步脚本按「最近 N 天变动」扫描（如双周 Skill 同步扫 14 天），跳一期会让这半个月的改动掉出下次窗口，永久漏推。增量型跟「同质」方向相反，别把「隔一周再跑也一样」套到它头上。
 3. **替用户定，不用反问**，但把「你要想补，说一声，两分钟能起」明说在后——不留悬空、也不擅烧 token。
 4. **根因修在参数上**：周任务加 `catch_up=true`（`cronjob action='update' job_id=<id> catch_up=true`），开机后会补跑一次。`jobs.json` 里该字段默认是 `None`，**不显式置 true 就不会补**。改完回读核实：
    ```bash
@@ -484,6 +493,42 @@ grep -n "Stream stale\|Broken pipe" ~/.hermes/logs/errors.log | tail  # ③ 真�
 本机指纹（2026-11-28/29 连续两天）：cron 报 `RuntimeError: agent reported failure` 或 `Operation interrupted: waiting for model response`，`errors.log` 同步出现 `Stream stale for 926s/944s (threshold 600s), model=deepseek-flash — Killing connection` + `Broken pipe`。→ 判定 provider 流卡死，不是任务本身坏；同一窗口内多个不同 job 一起挂（复盘/深读/认知对话）就是旁证。
 
 收尾三步：① 先探测 provider 是否恢复（流式首字节 <1s 即可用）；② `cronjob action='run'` 带**临时 prompt** 补跑（写明期次 + 原定时间 + 失败原因 + 成功后必须 `cron_receipt.sh ok 任务名 期次 补跑`），否则补跑出来的报告不知道该记哪一期、也不会发回执；③ 自己的状态回复也可能没投递成功——哨兵核不到就以它为准，直接补发，别争。
+
+### 周任务本地兜底哨兵 + 「失败即换 provider 重跑」（2026-11-29 落地）
+
+外部哨兵只认群里的回执，但模型流卡死时任务「跑了、失败、回执也没发」——外部看到的就是漏跑。本地这一侧要有确定性兜底：
+
+- 脚本 `~/.hermes/scripts/weekly_receipt_guard.py`（job `afd354ee0622`，`no_agent`，schedule `10,40,20 10,11,18,19 * * 0,5`）
+- 三段窗口：`:10` 早检（只处理「主线路已崩」）／`:40` 主检（没回执就换线路）／`:20` 复核（仍无 → 贴失败原文，不再重试）。对应 周五 18:10/18:40/19:20 复盘；周日 10:10/10:40/11:20 深读；周五 10:10/10:40/11:20 Skill 同步（仅偶数周，奇数周归 `biweekly_skip_guard.sh`）
+- **主线路第一次失败就切**（2026-12-04 加严）：`executions.db` 里最新一次若 `failed/interrupted/timeout` 或错误文本命中 `Stream stale|timed out|Operation interrupted|Broken pipe|invalid JSON|502/503` → 不等第二次，直接跑备用线路。这三个任务一周只跑一次，等第二次等于整周漏掉。
+- **补跑前先查重**：主线路其实 `ok`、只是回执丢了 → 不重跑，只 `cron_receipt.sh ok … 主线路成功·回执补发`，避免同一天发两份产物。
+- **「投递成功」= message_id + 事后 `mget` 查得到**：`notify()` 先试回话题、再试直发群，两级都要回读命中才算发出去；两级都失败才退 stdout 留档。连续 2 次投递失败再试一条告警，仍不通就写 `~/.hermes/cron/output/guard_delivery_alerts.log`。
+- 状态落盘 `~/.hermes/cron/weekly_guard_state.json`，**每个 job+期次只允许重跑一次**（用户定的护栏：不许连试）。
+- 自测：`GUARD_DOW/HOUR/MIN/WEEK/GUARD_STATE/GUARD_DRY=1` 覆盖，早检无崩溃、主检、复核、已重跑四种形态各跑一遍；**dry-run 会写 state，跑完必须清掉测试期次的键**，否则真到那周会判「已重跑过」而静默跳过。
+
+**建哨兵前先 `cronjob action='list'` 核现场，文档里的 job id 一律当线索不当事实。** 兜底 job 会被删、会改名、也可能只写进了文档从没真建过（本文档提到的脚本兜底 job 就不在线上列表里）。照着文档假设「已有兜底」→ 要么重复覆盖（两个哨兵同时补跑同一期，任务跑两遍、回执刷两条），要么该补的没人补。现状核对完再决定是新建、复用还是改。
+
+**agent 型回执哨兵已全部下线（2026-12-04）**：此前为复盘／Skill 同步／深读各建过一条 agent 型回执哨兵，与脚本守卫职责重复，实测出现在同一窗口抢跑（agent 型先用**同一** provider 重跑主任务，备用线路根本没跑，卡片却写“补跑”）。三条已删，**现在同一任务只留一个执行入口** = 脚本守卫 `afd354ee0622`。建新哨兵前先 `cronjob action='list'` 核现场，别按旧文档假设“已有”。
+
+**cron 的 `deliver` 第三段是话题根消息的 `om_` id，不是 `omt_`**：`feishu:<chat_id>:<根消息 om_id>`；取法 `lark-cli im +threads-messages-list --as bot --thread-id omt_xxx --order asc --page-size 1`。**建完逐字核 deliver 字符串**——`cronjob create` 不校验 chat_id/消息 id，手抄掉一位照样建成，到点才发现投到不存在的会话（本次三条里有一条抄错了一位，靠 `action='update'` 改回）。
+
+**「换 provider 重跑」怎么落地（不改 core）**：`hermes cron run` 不支持模型覆盖，fallback 链又只在 API 错误路径触发（`agent reported failure` / `Operation interrupted` 这类中断不走它）。可用的做法是给每个周任务建一条 **影子 job**：同 prompt、同 skills、`--model MiniMax-M3 --provider minimax-openai --paused`，哨兵缺回执时跑影子而不是主 job。影子 prompt 末尾固定加一段「备用线路说明 + 回执指令」，否则它不知道期次、也不会发回执。
+
+**为什么「配了 fallback 一次没接住」——机制（查过源码与日志，不是推测）**：失败原文若是 `RuntimeError: Operation interrupted: waiting for model response (566.9s elapsed)`，那是**空闲看门狗结束回合**，不是 provider 抛的 API 错误——错误分类器和 fallback 链根本没被调用。再看阈值顺序：stale 检测基线 180s，`>50k` 上下文抬到 240s，推理模型下限再抬，`errors.log` 实测打的是 600s；而看门狗在 ~567s 就收尾。**检测阈值高于看门狗打点 ⇒ 每一轮都是看门狗先赢，`stale-kill → 同 provider 重试 → 重试耗尽换线` 这条现成链路永远轮不到。** 判据：job 报的是 `Operation interrupted`（不是 `Non-streaming API call timed out`）⇒ 别再调 fallback 配置，问题在这条路径压根没进分类器。两个候选修法（**均未验证，别当结论说出去**）：① 配置级——给主 provider 显式 `stale_timeout_seconds: 120~180`，把检测压到看门狗之前，让现成链路有机会跑；② 源码级——在 `agent/turn_api_call.py::handle_api_interrupt` 的「无可见产出」分支里激活 fallback。先做①并用真实失败场景验收，可回滚、不动源码。
+
+**MiniMax-M3 在 cron 路径（非流式 + max_tokens 4096）上的实测**（`~/.hermes/scripts/minimax_cron_probe.py`，真实 skill 上下文）：复盘 31.8K 字符 8.1s/13.4s、深读 21.2K 4.1s/5.1s、同步 1K 5.0s/9.6s，6/6 成功。
+
+**2026-12-04 起三个周任务已经正式换到 M3（不再是「只当备用」）**：主线路 `minimax-openai/MiniMax-M3`，备用线路 `deepseek/deepseek-v4-pro`（两条影子 job 对调模型，仍 `once at 2099-12-31` + paused）。原因是 deepseek-flash 扛不住约 76k 上下文——两周卡死都出在这里。改模型只能走 `hermes cron edit <id> --model X --provider Y`（`cronjob action=update` 没有 model 参数）。
+
+**投递对账哨兵（`~/.hermes/scripts/cron_delivery_audit.py`，no_agent，每天 09:10）**：既然 `executions.delivery_outcome` 会说谎（见 2.6），就让脚本每天把两表按 `execution_id` 对一遍——只有 `delivery_outcome='delivered'` **且** `deliveries.status='delivered'` 才算真送到，其余全算「记成已发、实际没到」。无异常空 stdout（零噪音），有异常发一条带 job 名/时间/错误原文的告警进话题。
+- **必须排除 `no_agent` 脚本 job 的 `MISSING_ROW`**：脚本类任务的 stdout 走另一条投递路径，`deliveries.db` 里本来就不留行，不排除会每天误报一批假阳性（实测：不排除时 26h 内报 1 条、7 天内报 7 条，全是脚本哨兵）。
+- 历史行会被滚动覆盖（早期 `delivery_outcome='delivered'` 而 `deliveries.status='failed'` 的那批已经查不回来）——对账只防以后，不能拿它去追旧账。
+
+**两个已验证的坑（2026-12-04 实战，都造成过假成功/假投递）**：
+
+1. **`hermes cron run <paused_job>` 什么都不跑，但退出码是 0。** 输出里只有一行 `Job is paused/disabled; resume it before running.`。按退出码判成功会得到“已重跑”的假结论。正确姿势：`hermes cron resume <id>` → `hermes cron run <id>`，并校验输出里没有 `paused` 字样；备用线路用 `once at 2099-12-31` 的 schedule 就不会自己到点。
+2. **cron 的 `deliver: feishu:<chat_id>:<thread_id>` 在这条路径上会被拒（`230001 invalid receive_id`）。** 消息发不出去，job 记 `delivery_failed`，群里什么都没看到。可靠做法：job 设 `deliver=local`，脚本自己用 `lark-cli im +messages-reply --message-id <话题根消息> --reply-in-thread --as bot` 投递（跟 `cron_receipt.sh` 同一条链），投递失败才回退 stdout。
+3. **两个哨兵抢同一个窗口 = 双份重跑**。实测 18:40 同时有一个 agent 型哨兵和脚本哨兵触发，agent 型抢先重跑了主任务（同 provider），备用线路根本没跑，但卡片上写着“补跑”。建新哨兵前先 `cronjob action='list'` 扫一遍已有的，同一任务只留一个执行入口。
 
 **长跑进程卫生巡检（周期复盘时顺手做）**：`ps -eo pid,lstart,etime,command | grep -E "hermes|poll"`。除主 gateway 外，任何「预期短命却活了多天」的进程都要点名（实测：会议自动检测守护 `poll-v5.sh` 自 09-04 起跑了 21 天、10s 轮询）——是功能就留、是残留就停，别让它无声耗资源。
 
